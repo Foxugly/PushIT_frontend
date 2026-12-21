@@ -50,7 +50,7 @@
     "@angular/cli": "^22.3.2",
     "@angular/compiler-cli": "^22.3.3",
     "@playwright/test": "^1.66.0",
-    "@sentry/cli": "4.8.0",
+    "@sentry/cli": "4.9.0",
     "@vitest/coverage-v8": "^5.1.2",
     "jsdom": "~31.2.0",
     "typescript": "~6.0.3",
