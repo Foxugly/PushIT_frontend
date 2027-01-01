@@ -158,36 +158,29 @@ jobs:
           BUCKET: ${{ secrets.S3_DEPLOY_BUCKET }}
           SHA: ${{ steps.pkg.outputs.sha }}
         run: |
-          # AWS-RunShellScript runs as ROOT. Steps: heal ownership; (django,
-          # umask 027) git reset → refresh deploy artifacts; install unit / root
-          # fetch-script / nginx vhost from the COMMITTED git blob (never the
-          # django tree → §3.10); enable unit; pull the bundle from S3 via the
+          # AWS-RunShellScript runs as ROOT. Steps: install unit, root fetch script and
+          # vhost from the COMMITTED git blob (never an app-writable tree → §3.10);
+          # enable unit; pull the bundle from S3 via the
           # instance role (blank the certbot creds) and atomic-swap into the
           # docroot; restart the runtime-fetch unit (writes the SSM snippet); puis
           # RECHARGE nginx explicitement — le runtime-fetch saute son reload quand
           # le snippet SSM est inchange, donc un changement de VHOST n'etait jamais
           # applique : deploiement vert, fichier sur disque, nginx sur l'ancienne
           # conf. Constate le 2026-07-28. Normalise les perms.
-          APP=/var/www/django_websites/PushIT_frontend
-          DOC="$APP/dist/pushit-frontend/browser"
+          WWW=/srv/pushit/www
           # Root lit les blobs qu'il installe dans SON PROPRE miroir nu (root:root 700),
-          # alimente depuis GitHub au SHA deploye — jamais dans le checkout django, dont
-          # .git (refs, config, hooks) est reecrivable par django (escalade vers root).
+          # alimente depuis GitHub au SHA deploye — jamais dans un dossier que
+          # l'app peut reecrire (escalade vers root).
           M=/var/lib/fleet-deploy/PushIT_frontend.git
           GB="git --git-dir=$M show $SHA"
-          # Ecritures dans l'arbre de django = EN DJANGO (§3.10). django possede
-          # $APP : il pourrait y planter un lien symbolique pour qu'un rsync/tar/mv
-          # de root ecrive dans /etc. Root ne fait donc que ce qui exige root
-          # (miroir, units, nginx, systemctl). Le bundle S3, telecharge par root
-          # (role d'instance) dans un mktemp -d prive (700), est passe a django sur
-          # stdin (redirection ouverte par root) et extrait par django dans
-          # dist/.bundle-new AVANT toute rotation (echec = arret, docroot intact),
-          # puis tourne et publie par django. chown -R -h ne suit aucun lien ;
-          # le chmod final tourne en django.
+          # Root n'ecrit jamais dans un dossier de l'app (§3.10) : un lien symbolique plante
+          # la le ferait ecrire ailleurs. Il telecharge le bundle (role d'instance) dans un
+          # mktemp -d prive et le passe a pushit sur stdin. pushit prepare $WWW/site.new a cote,
+          # puis l'echange avec site : un echec avant l'echange laisse le site intact.
+          # $WWW est setgid (groupe www-data = nginx). cp, jamais rsync : rsync perd le
+          # setgid des le deuxieme niveau, et nginx repond alors 403 (OPERATIONS.md §3.31).
           cat > /tmp/ssm-params.json <<EOF
           { "commands": [
-            "chown -R -h django:www-data $APP",
-            "sudo -u django bash -c 'umask 027; cd $APP && git fetch --quiet origin main && git reset --hard --quiet origin/main'",
             "install -d -m 700 -o root -g root /var/lib/fleet-deploy",
             "[ -d $M ] || git init --quiet --bare $M",
             "git --git-dir=$M fetch --quiet --depth=1 https://github.com/Foxugly/PushIT_frontend.git $SHA && git --git-dir=$M cat-file -e $SHA^{commit} || exit 1",
@@ -197,15 +190,12 @@ jobs:
             "systemctl daemon-reload && systemctl enable --quiet pushit-frontend-runtime-fetch",
             "T=\$(mktemp -d) || exit 1",
             "env AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_CONFIG_FILE=/dev/null aws s3 cp s3://$BUCKET/builds/pushit-frontend/$SHA.tar.gz \$T/pfe.tar.gz --region eu-west-1",
-            "sudo -u django sh -c 'umask 027; mkdir -p $APP/dist && rm -rf $APP/dist/.bundle-new && mkdir $APP/dist/.bundle-new && tar --no-same-owner --no-overwrite-dir -xzf - -C $APP/dist/.bundle-new' < \$T/pfe.tar.gz || exit 1",
-            "sudo -u django sh -c 'rm -rf $APP/dist/.bundle-prev; [ -d $APP/dist/.bundle-current ] && mv $APP/dist/.bundle-current $APP/dist/.bundle-prev || true'",
-            "sudo -u django sh -c 'rm -rf $APP/dist/.bundle-current && mv $APP/dist/.bundle-new $APP/dist/.bundle-current'",
-            "sudo -u django sh -c 'umask 027; mkdir -p $DOC && rsync -a --delete $APP/dist/.bundle-current/ $DOC/'",
-            "sudo -u django sh -c '[ -d $APP/dist/.bundle-prev ] && rsync -a --ignore-existing $APP/dist/.bundle-prev/ $DOC/ || true'",
+            "sudo -u pushit sh -c 'umask 027; cd $WWW && rm -rf .bundle-new site.new && mkdir .bundle-new && tar --no-same-owner --no-overwrite-dir -xzf - -C .bundle-new' < \$T/pfe.tar.gz || exit 1",
+            "sudo -u pushit sh -c 'umask 027; cd $WWW && mkdir site.new && cp -r .bundle-new/. site.new/ && { [ ! -d .bundle-current ] || cp -r --update=none .bundle-current/. site.new/; }' || exit 1",
+            "sudo -u pushit sh -c 'cd $WWW && rm -rf site.old .bundle-current && mv .bundle-new .bundle-current && { [ ! -d site ] || mv site site.old; } && mv site.new site && rm -rf site.old' || exit 1",
             "rm -rf \$T",
             "systemctl restart pushit-frontend-runtime-fetch",
-            "nginx -t && systemctl reload nginx",
-            "chown -R -h django:www-data $APP && sudo -u django chmod -R g-w,o-rwx $APP"
+            "nginx -t && systemctl reload nginx"
           ], "executionTimeout": ["900"] }
           EOF
           CMD_ID=$(aws ssm send-command \
